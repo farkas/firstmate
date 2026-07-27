@@ -65,8 +65,15 @@ FM_BACKEND_CONFIG_DIR="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # spawn-capable; unlike tmux/herdr/zellij it is also the worktree provider.
 # cmux is EXPERIMENTAL and spawn-capable, session-provider-only like
 # herdr/zellij - verified against the real 0.64.17 binary (docs/cmux-backend.md).
+# ssh is EXPERIMENTAL and runs the tmux adapter's operations against a REMOTE
+# host's tmux over ssh, so firstmate can supervise a crewmate on a second
+# machine (docs/ssh-backend.md). It is a KNOWN backend but NOT spawn-capable via
+# fm-spawn.sh: fm-spawn's local-worktree and turn-end-hook assumptions do not
+# hold for a remote task, so remote spawn is a documented boundary. The adapter
+# owns supervision (capture/send/kill/liveness) plus create/container primitives
+# for the plumbing path, and selection is explicit only (never auto-detected).
 # codex-app remains deliberately absent; see docs/codex-app-backend.md.
-FM_BACKEND_KNOWN="tmux herdr zellij orca cmux"
+FM_BACKEND_KNOWN="tmux herdr zellij orca cmux ssh"
 FM_BACKEND_SPAWN="tmux herdr zellij orca cmux"
 
 # fm_backend_list_contains: whitespace-delimited membership without relying on
@@ -315,6 +322,10 @@ fm_backend_required_tools() {  # <backend>
     zellij) printf '%s' 'zellij jq treehouse' ;;
     cmux)   printf '%s' 'cmux jq treehouse' ;;
     orca)   printf '%s' 'orca' ;;
+    # ssh needs only the local ssh client; the remote's tmux (and, for a real
+    # agent, treehouse and the agent CLI) is the captain's documented
+    # provisioning, not a local dependency bootstrap can check (docs/ssh-backend.md).
+    ssh)    printf '%s' 'ssh' ;;
     *) return 1 ;;
   esac
 }
@@ -460,6 +471,13 @@ fm_backend_source() {  # <name>
         _FM_BACKEND_CMUX_SOURCED=1
       fi
       ;;
+    ssh)
+      if [ -z "${_FM_BACKEND_SSH_SOURCED:-}" ]; then
+        # shellcheck source=/dev/null
+        . "$FM_BACKEND_LIB_DIR/backends/ssh.sh" || return 1
+        _FM_BACKEND_SSH_SOURCED=1
+      fi
+      ;;
   esac
 }
 
@@ -531,6 +549,7 @@ fm_backend_capture() {  # <backend> <target> <lines> [expected-label]
     zellij) fm_backend_zellij_capture "$@" ;;
     orca) fm_backend_orca_capture "$@" ;;
     cmux) fm_backend_cmux_capture "$@" ;;
+    ssh) fm_backend_ssh_capture "$@" ;;
     *) echo "error: no capture implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -546,6 +565,7 @@ fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
     zellij) fm_backend_zellij_send_key "$@" ;;
     orca) fm_backend_orca_send_key "$@" ;;
     cmux) fm_backend_cmux_send_key "$@" ;;
+    ssh) fm_backend_ssh_send_key "$@" ;;
     *) echo "error: no send-key implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -563,6 +583,7 @@ fm_backend_send_text_submit() {  # <backend> <target> <text> <retries> <enter-sl
     zellij) fm_backend_zellij_send_text_submit "$@" ;;
     orca) fm_backend_orca_send_text_submit "$@" ;;
     cmux) fm_backend_cmux_send_text_submit "$@" ;;
+    ssh) fm_backend_ssh_send_text_submit "$@" ;;
     *) echo "error: no send-text implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -580,6 +601,7 @@ fm_backend_kill() {  # <backend> <target>
     zellij) fm_backend_zellij_kill "$@" ;;
     orca) fm_backend_orca_kill "$@" ;;
     cmux) fm_backend_cmux_kill "$@" ;;
+    ssh) fm_backend_ssh_kill "$@" ;;
     *) echo "error: no kill implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -642,6 +664,7 @@ fm_backend_composer_state() {  # <backend> <target> -> empty|pending|pending-unp
     herdr) fm_backend_herdr_composer_state "$@" ;;
     orca) fm_backend_orca_composer_state "$@" ;;
     cmux) fm_backend_cmux_composer_state "$@" ;;
+    ssh) fm_backend_ssh_composer_state "$@" ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -691,6 +714,10 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
       fm_backend_source cmux || return 1
       fm_backend_cmux_target_ready "$target" "$expected_label"
       ;;
+    ssh)
+      fm_backend_source ssh || return 1
+      fm_backend_ssh_target_exists "$target"
+      ;;
     *)
       return 1
       ;;
@@ -709,7 +736,10 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
 # Only `dead` and `missing` license recovery. The tmux adapter requires a
 # successful session inventory and returns `missing` only when it omits the
 # exact window; the Herdr adapter reuses its husk
-# classifier. Zellij remains unverified because its secondmate ghost-tab and
+# classifier. The ssh adapter reuses the tmux classifier against the remote's
+# tmux, so an ssh transport failure (whose message never matches tmux's own
+# missing-session strings) collapses to `unreadable` and never licenses
+# recovery. Zellij remains unverified because its secondmate ghost-tab and
 # agent-process recovery path has not been empirically validated. Orca and cmux
 # do not support secondmate spawns.
 fm_backend_agent_state() {  # <backend> <target>
@@ -718,6 +748,7 @@ fm_backend_agent_state() {  # <backend> <target>
   case "$backend" in
     tmux) fm_backend_tmux_agent_state "$target" ;;
     herdr) fm_backend_herdr_agent_state "$target" ;;
+    ssh) fm_backend_ssh_agent_state "$target" ;;
     *) printf 'unverified' ;;
   esac
 }

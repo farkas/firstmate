@@ -30,7 +30,8 @@
     "docs/herdr-backend.md",
     "docs/zellij-backend.md",
     "docs/orca-backend.md",
-    "docs/cmux-backend.md"
+    "docs/cmux-backend.md",
+    "docs/ssh-backend.md"
   ],
   "requiredOwnerPointers": [
     {
@@ -99,6 +100,10 @@
     },
     {
       "source": "docs/codex-app-backend.md",
+      "target": "docs/verification/runtime-backends.md"
+    },
+    {
+      "source": "docs/ssh-backend.md",
       "target": "docs/verification/runtime-backends.md"
     }
   ],
@@ -261,6 +266,10 @@
     },
     {
       "path": "docs/sessionstart-nudge.md",
+      "audience": "operator-current"
+    },
+    {
+      "path": "docs/ssh-backend.md",
       "audience": "operator-current"
     },
     {

@@ -316,6 +316,32 @@ tests/fm-backend-cmux-smoke.test.sh
 
 The real smoke proves socket access, fresh readiness, current-path probing, send and keys, bounded capture, title identity, and guarded exact cleanup.
 
+## ssh (remote machine)
+
+Verified on 2026-07-27 against a real remote (macOS 26.5.1, arm64, tmux 3.7b at `/opt/homebrew/bin/tmux`) reached over Tailscale from a macOS laptop.
+The ssh adapter runs the tmux adapter's operations against the remote's tmux through an ssh shim that shell-quotes every argument (`bin/backends/ssh.sh`); the reference-machine paths and tailnet names are intentionally not retained here.
+
+Forward plumbing was driven end to end through the `fm_backend_*` dispatch layer:
+
+- `container_ensure` created/ensured the remote `firstmate` session;
+- `create_task` created the remote task window and returned its stable id, and a second create for the same name was refused;
+- `target_exists` reported the live window present (a cheap read with the same tmux active-window fallback the local tmux backend has);
+- `send_text_line` + `capture` executed `printf 'plumb-out %s\n' shipshape` remotely and read back `plumb-out shipshape`, proving a spaced/quoted argument survives ssh's remote-shell re-parse;
+- `send_literal` + `send_key Enter` submitted as two steps;
+- `send_text_submit` ran the full composer + verify-and-retry submit core over ssh (a bare shell yields the conservative `pending` verdict because it has no agent composer to prove empty; a real agent TUI yields `empty` exactly as locally);
+- `agent_state` classified a bare remote shell `dead`; after `kill`, a readable remote session classified the window `missing`.
+
+State signaling uses reverse-ssh write-back (`docs/ssh-backend.md`): the remote runs one `ssh <local_host> "cat >> <status>"` / `"touch <turn-ended>"` into this home's `state/`, so the local watcher wakes with no change.
+Reverse connectivity was confirmed - the remote reaches the local machine's sshd over the tailnet - pending only the captain authorizing the remote's key in the local `~/.ssh/authorized_keys` (a documented one-time grant).
+Reverse write-back receipt was proven: the built commands append/touch byte-for-byte into the exact local `state/` files, including a path with an embedded single quote (no injection).
+
+```sh
+tests/fm-backend-ssh.test.sh                     # fake-ssh unit/conformance, runs in CI
+FM_SSH_LIVE_HOST=<ssh-target> FM_SSH_LIVE_TMUX=<remote tmux> tests/fm-backend-ssh.test.sh   # opt-in live smoke
+```
+
+The live smoke reproduces spawn/send/capture/agent-state/kill against a real remote when `FM_SSH_LIVE_HOST` is set.
+
 ## Codex App host tools
 
 A reusable Desktop host-tool smoke ran on 2026-07-06 against Codex Desktop bundle version 26.623.101652, build 4674, bundle id `com.openai.codex`.

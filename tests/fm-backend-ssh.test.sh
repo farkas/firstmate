@@ -10,8 +10,8 @@
 #      output. This proves, WITHOUT a real remote, that dispatch routes ssh to
 #      the adapter, that the shim forwards the correct tmux subcommands with
 #      argument boundaries preserved across ssh's remote-shell re-parsing, and
-#      that agent-state classification, config parsing, and the reverse-ssh
-#      write-back builders behave.
+#      that agent-state classification, config parsing, and the outbound
+#      master-pull state signaling behave.
 #   2. Live smoke (opt-in): set FM_SSH_LIVE_HOST=<ssh-target> (and optionally
 #      FM_SSH_LIVE_TMUX=<remote tmux path>) to drive a REAL remote tmux end to
 #      end. Skipped by default so CI never needs a remote.
@@ -217,16 +217,20 @@ test_ssh_agent_state_alive_dead_missing() {
   pass "fm_backend_agent_state ssh: alive/dead/missing via the remote tmux inventory + pane command"
 }
 
-# --- reverse-ssh write-back builders (state signaling) -----------------------
+# --- master-pull state signaling (outbound only; docs/ssh-backend.md) --------
+#
+# The remote worker writes its OWN status/turn-end signals to files LOCAL to the
+# remote; the master polls OUTBOUND over ssh, reads them, and reflects them into
+# this home's local state files. The remote never connects back. These tests use
+# a fake local `ssh` that logs its argv and evals the remote command against
+# "remote" files (real local temp files), which is the ONLY connection in the
+# flow and is always outbound to the configured host.
 
-test_ssh_reverse_writeback_builders() {
-  local dir fb cfg statedir sshlog status_cmd touch_cmd
-  dir="$TMP_ROOT/reverse"; mkdir -p "$dir"; statedir="$dir/state"; mkdir -p "$statedir"
-  # A fake local `ssh` that stands in for the LOCAL host receiving the write-back:
-  # it evals the remote command (the `cat >>`/`touch` the remote worker would run
-  # against this home's state/), proving the built command's quoting produces the
-  # right file operation on the right path with no injection.
-  fb="$dir/fakebin"; mkdir -p "$fb"
+# make_pull_fakebin: a PATH dir whose fake `ssh` logs argv then evals the remote
+# command it was asked to run (the master's read against the remote files).
+make_pull_fakebin() {  # <dir> -> echoes fakebin dir
+  local dir=$1 fb="$1/fakebin"
+  mkdir -p "$fb"
   cat > "$fb/ssh" <<'SH'
 #!/usr/bin/env bash
 set -u
@@ -234,36 +238,124 @@ set -u
 eval "${!#}"
 SH
   chmod +x "$fb/ssh"
-  cfg="$dir/cfg"; write_ssh_config "$cfg" "host=h"
+  printf '%s\n' "$fb"
+}
+
+test_ssh_master_pull_state() {
+  local dir fb remotedir localstate cfg sshlog id
+  dir="$TMP_ROOT/pull"; mkdir -p "$dir"
+  remotedir="$dir/remote-state"; mkdir -p "$remotedir"   # stands in for the REMOTE fs
+  localstate="$dir/local-state"; mkdir -p "$localstate"  # this home's state/
+  fb=$(make_pull_fakebin "$dir")
+  cfg="$dir/cfg"; write_ssh_config "$cfg" "host=studio.ts.net" "remote_state_dir=$remotedir"
   FM_SSH_CONFIG="$cfg" fm_backend_source ssh
   sshlog="$dir/ssh.log"; : > "$sshlog"
+  id="task-a"
 
-  # Status: build the remote command, pipe a status line into it; the append must
-  # land byte-for-byte in the exact local status file - what the watcher reads.
-  status_cmd=$(fm_backend_ssh_reverse_status_cmd "my.local.ts.net" "$statedir/task-a.status" "-o BatchMode=yes")
-  printf 'working: remote crewmate reporting\n' | env PATH="$fb:$PATH" FM_SSH_LOG="$sshlog" bash -c "$status_cmd"
-  printf 'done: PR https://example/pr/1\n' | env PATH="$fb:$PATH" FM_SSH_LOG="$sshlog" bash -c "$status_cmd"
-  [ "$(cat "$statedir/task-a.status")" = $'working: remote crewmate reporting\ndone: PR https://example/pr/1' ] \
-    || fail "reverse status write-back did not append byte-for-byte to the local status file"
-  # It targeted the local host with the given opts.
-  assert_contains "$(cat "$sshlog")" $'ssh\x1f-o\x1fBatchMode=yes\x1fmy.local.ts.net' \
-    "reverse status write-back did not ssh to the local host with the configured opts"
+  # The remote worker wrote its OWN local signals (no ssh involved on its side).
+  printf 'working: remote crewmate up\n' > "$remotedir/$id.status"
+  printf '1\n' > "$remotedir/$id.turn-ended"
 
-  # Turn-end: the touch must create the exact local .turn-ended file.
-  touch_cmd=$(fm_backend_ssh_reverse_touch_cmd "my.local.ts.net" "$statedir/task-a.turn-ended" "")
-  env PATH="$fb:$PATH" FM_SSH_LOG="$sshlog" bash -c "$touch_cmd"
-  [ -f "$statedir/task-a.turn-ended" ] || fail "reverse turn-end write-back did not create the local .turn-ended file"
+  # Pull 1: master reads outbound and reflects into local state/.
+  PATH="$fb:$PATH" FM_SSH_CONFIG="$cfg" FM_SSH_LOG="$sshlog" \
+    fm_backend_ssh_pull_state "$id" "$localstate" || fail "pull 1 failed"
+  [ "$(cat "$localstate/$id.status")" = "working: remote crewmate up" ] \
+    || fail "pull 1 did not reflect the remote status line: '$(cat "$localstate/$id.status")'"
+  [ -f "$localstate/$id.turn-ended" ] || fail "pull 1 did not touch local turn-ended"
+  # Every connection was OUTBOUND to the configured host; there is no reverse channel.
+  assert_contains "$(cat "$sshlog")" $'\x1f''studio.ts.net' "pull did not ssh out to the configured host"
 
-  # Injection safety: a path with a single quote and a space lands as one exact
-  # file, never splitting or executing.
-  mkdir -p "$statedir/it's dir"
-  local tricky_path="$statedir/it's dir/x.status" tricky_cmd
-  tricky_cmd=$(fm_backend_ssh_reverse_status_cmd "h" "$tricky_path" "")
-  printf 'blocked: needs a key\n' | env PATH="$fb:$PATH" FM_SSH_LOG="$sshlog" bash -c "$tricky_cmd"
-  [ "$(cat "$tricky_path")" = "blocked: needs a key" ] \
-    || fail "reverse write-back did not safely handle a path with a single quote and space"
+  # Pull 2 (no remote change): idempotent - no duplicate status line, and a
+  # deleted local turn-ended is NOT recreated because the counter is unchanged.
+  rm -f "$localstate/$id.turn-ended"
+  PATH="$fb:$PATH" FM_SSH_CONFIG="$cfg" FM_SSH_LOG="$sshlog" \
+    fm_backend_ssh_pull_state "$id" "$localstate" || fail "pull 2 failed"
+  [ "$(cat "$localstate/$id.status")" = "working: remote crewmate up" ] \
+    || fail "pull 2 duplicated the status line"
+  [ ! -f "$localstate/$id.turn-ended" ] \
+    || fail "pull 2 re-touched turn-ended though the remote counter was unchanged"
 
-  pass "fm_backend_ssh_reverse_*_cmd: reverse-ssh append/touch land byte-for-byte on the exact local path (quoting/injection-safe)"
+  # Remote worker appends a new line and ends another turn (counter advances).
+  printf 'done: PR https://example/pr/1\n' >> "$remotedir/$id.status"
+  printf '2\n' > "$remotedir/$id.turn-ended"
+  PATH="$fb:$PATH" FM_SSH_CONFIG="$cfg" FM_SSH_LOG="$sshlog" \
+    fm_backend_ssh_pull_state "$id" "$localstate" || fail "pull 3 failed"
+  [ "$(cat "$localstate/$id.status")" = $'working: remote crewmate up\ndone: PR https://example/pr/1' ] \
+    || fail "pull 3 did not append exactly the one new status line: '$(cat "$localstate/$id.status")'"
+  [ -f "$localstate/$id.turn-ended" ] \
+    || fail "pull 3 did not re-touch turn-ended after the counter advanced"
+
+  pass "fm_backend_ssh_pull_state: outbound-only master-pull reflects remote status/turn-end into local state (no dupes, idempotent)"
+}
+
+test_ssh_master_pull_quoting_safety() {
+  local dir fb remotedir localstate cfg sshlog id tricky_line
+  dir="$TMP_ROOT/pull-quote"; mkdir -p "$dir"
+  # A remote_state_dir path with a space AND a single quote - the shim must quote it.
+  remotedir="$dir/it's remote"; mkdir -p "$remotedir"
+  localstate="$dir/local"; mkdir -p "$localstate"
+  fb=$(make_pull_fakebin "$dir")
+  cfg="$dir/cfg"; write_ssh_config "$cfg" "host=h" "remote_state_dir=$remotedir"
+  FM_SSH_CONFIG="$cfg" fm_backend_source ssh
+  sshlog="$dir/ssh.log"; : > "$sshlog"
+  id="task-b"
+  # A status line with a single quote and shell metacharacters. The pull only
+  # cats the file and appends the bytes, so it must land verbatim - never
+  # expanded or executed.
+  # The literal $HOME / `id` / quote are deliberate: they must land verbatim.
+  # shellcheck disable=SC2016
+  tricky_line='blocked: $HOME `id` stays literal - it'\''s fine'
+  printf '%s\n' "$tricky_line" > "$remotedir/$id.status"
+  printf '1\n' > "$remotedir/$id.turn-ended"
+  PATH="$fb:$PATH" FM_SSH_CONFIG="$cfg" FM_SSH_LOG="$sshlog" \
+    fm_backend_ssh_pull_state "$id" "$localstate" || fail "quoting pull failed"
+  [ "$(cat "$localstate/$id.status")" = "$tricky_line" ] \
+    || fail "master-pull did not land a quoted/metachar status line byte-for-byte: '$(cat "$localstate/$id.status")'"
+  [ -f "$localstate/$id.turn-ended" ] || fail "master-pull did not touch turn-ended for a quoted remote path"
+  pass "fm_backend_ssh_pull_state: a remote path with space+quote and a metachar status line survive byte-for-byte"
+}
+
+test_ssh_remote_write_commands() {
+  local dir cfg rd id scmd tcmd
+  dir="$TMP_ROOT/remote-write"; mkdir -p "$dir"
+  rd="$dir/rstate"    # NOT pre-created: the command must mkdir it (like a fresh remote).
+  cfg="$dir/cfg"; write_ssh_config "$cfg" "host=h" "remote_state_dir=$rd"
+  FM_SSH_CONFIG="$cfg" fm_backend_source ssh
+  id="task-w"
+  scmd=$(FM_SSH_CONFIG="$cfg" fm_backend_ssh_remote_status_cmd "$id")
+  tcmd=$(FM_SSH_CONFIG="$cfg" fm_backend_ssh_remote_turnend_cmd "$id")
+  # These run on the remote's OWN shell/fs; running them locally mirrors that
+  # exactly. The status command is a stdin consumer: fed a line via a pipe, it
+  # creates the dir and appends. Two appends accumulate.
+  printf 'working: one\n' | bash -c "$scmd"
+  printf 'done: two\n'    | bash -c "$scmd"
+  [ "$(cat "$rd/$id.status")" = $'working: one\ndone: two' ] \
+    || fail "remote status-write command did not append both lines: '$(cat "$rd/$id.status")'"
+  # The turn-end command advances a monotonic, clock-independent counter each run.
+  bash -c "$tcmd"; [ "$(cat "$rd/$id.turn-ended")" = 1 ] || fail "turn-end counter should start at 1"
+  bash -c "$tcmd"; [ "$(cat "$rd/$id.turn-ended")" = 2 ] || fail "turn-end counter should advance to 2"
+  pass "fm_backend_ssh_remote_*_cmd: remote-local status append + monotonic turn-end counter, no ssh"
+}
+
+test_ssh_no_reverse_channel() {
+  FM_SSH_CONFIG=/dev/null fm_backend_source ssh
+  # The reverse-ssh write-back builders are GONE: the slave must never connect to
+  # the master.
+  ! declare -F fm_backend_ssh_reverse_status_cmd >/dev/null 2>&1 \
+    || fail "reverse-ssh status builder must be removed (slave must never connect to master)"
+  ! declare -F fm_backend_ssh_reverse_touch_cmd >/dev/null 2>&1 \
+    || fail "reverse-ssh touch builder must be removed"
+  # The remote-write commands the remote worker embeds contain NO ssh: they run
+  # on the remote's own filesystem.
+  local scmd tcmd
+  scmd=$(FM_SSH_CONFIG=/dev/null fm_backend_ssh_remote_status_cmd task-x)
+  tcmd=$(FM_SSH_CONFIG=/dev/null fm_backend_ssh_remote_turnend_cmd task-x)
+  case "$scmd" in *ssh*) fail "remote status-write command must not contain ssh: '$scmd'" ;; esac
+  case "$tcmd" in *ssh*) fail "remote turn-end-write command must not contain ssh: '$tcmd'" ;; esac
+  # And they target the configured per-task remote paths under remote_state_dir.
+  assert_contains "$scmd" "task-x.status" "remote status-write command lost its per-task path"
+  assert_contains "$tcmd" "task-x.turn-ended" "remote turn-end-write command lost its per-task path"
+  pass "no reverse channel: reverse builders removed; remote-write commands are local-only (no ssh)"
 }
 
 # --- registration: known but not spawn-capable; required tools ---------------
@@ -294,6 +386,7 @@ test_ssh_live_smoke() {
     "host=$FM_SSH_LIVE_HOST" \
     "remote_tmux=${FM_SSH_LIVE_TMUX:-tmux}" \
     "remote_session=fm-ssh-selftest" \
+    "remote_state_dir=/tmp/fm-ssh-selftest-state" \
     "ssh_opts=-o BatchMode=yes -o ConnectTimeout=10"
   export FM_SSH_CONFIG="$cfg"
   fm_backend_source ssh
@@ -313,9 +406,27 @@ test_ssh_live_smoke() {
   [ "$(fm_backend_agent_state ssh "$t")" = dead ] || fail "live: a bare remote shell should be dead"
   fm_backend_ssh_kill "$t"
   [ "$(fm_backend_agent_state ssh "$t")" = missing ] || fail "live: killed window should be missing"
+
+  # Master-pull state signaling, end to end, with ZERO reverse connections: seed
+  # the remote's OWN signal files by running the remote-write commands on the
+  # remote over one OUTBOUND ssh (exactly what a remote worker runs locally),
+  # then pull them home and verify the local state files.
+  local localstate rscmd rtcmd
+  localstate="$dir/live-state"; mkdir -p "$localstate"
+  rscmd=$(fm_backend_ssh_remote_status_cmd fm-live1)
+  fm_backend_ssh_pull_exec "printf 'working: live remote up\n' | $rscmd" \
+    || fail "live: seed remote status"
+  rtcmd=$(fm_backend_ssh_remote_turnend_cmd fm-live1)
+  fm_backend_ssh_pull_exec "$rtcmd" || fail "live: seed remote turn-end"
+  fm_backend_ssh_pull_state fm-live1 "$localstate" || fail "live: pull_state"
+  [ "$(cat "$localstate/fm-live1.status" 2>/dev/null)" = "working: live remote up" ] \
+    || fail "live: master-pull did not reflect the remote status line"
+  [ -f "$localstate/fm-live1.turn-ended" ] || fail "live: master-pull did not reflect the remote turn-end"
+  fm_backend_ssh_pull_exec "rm -rf /tmp/fm-ssh-selftest-state" || true
+
   ( fm_backend_ssh_env; tmux() { fm_backend_ssh_run "$@"; }; tmux kill-session -t "$ses" 2>/dev/null ) || true
   unset FM_SSH_CONFIG
-  pass "live smoke: spawn/send/capture/agent-state/kill against the real remote $FM_SSH_LIVE_HOST"
+  pass "live smoke: spawn/send/capture/agent-state/kill + outbound master-pull state signaling against the real remote $FM_SSH_LIVE_HOST"
 }
 
 test_ssh_config_get
@@ -325,6 +436,9 @@ test_ssh_capture_dispatch_and_quoting
 test_ssh_send_text_quoting_boundaries
 test_ssh_kill_best_effort
 test_ssh_agent_state_alive_dead_missing
-test_ssh_reverse_writeback_builders
+test_ssh_master_pull_state
+test_ssh_master_pull_quoting_safety
+test_ssh_remote_write_commands
+test_ssh_no_reverse_channel
 test_ssh_registration
 test_ssh_live_smoke

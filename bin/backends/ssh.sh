@@ -29,25 +29,34 @@
 # (docs/ssh-backend.md "Remote spawn integration"); until then this adapter owns
 # supervision of a remote endpoint (capture/send/kill/liveness) plus the
 # create/container primitives the plumbing test drives directly, and the
-# remote-worker state signaling reaches the local watcher over reverse ssh
-# (docs/ssh-backend.md "State signaling").
+# remote-worker state signaling reaches the local watcher by MASTER-PULL: every
+# ssh connection is initiated by the local firstmate outbound to the remote, and
+# the remote NEVER connects back (docs/ssh-backend.md "State signaling").
+#
+# Trust direction is master -> slave only. The remote (slave) has no write
+# access to this machine (master) and never opens a connection to it. It writes
+# its own status/turn-end signals to files LOCAL to the remote; the master polls
+# outbound over ssh, reads them, and writes them into this home's local state/,
+# so the watcher wakes with no change.
 #
 # config/ssh-backend (LOCAL, gitignored) is the single owner of the connection
 # parameters; fm_backend_ssh_config_get reads it. Fields (key=value, one per
 # line, `#` comments allowed):
-#   host           REQUIRED. The ssh target, e.g. host.tailnet.ts.net or an
-#                  ssh_config alias.
-#   remote_tmux    Path to tmux ON THE REMOTE. Default `tmux`. A non-interactive
-#                  ssh session gets a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin
-#                  on macOS), so a Homebrew tmux needs the full path here, e.g.
-#                  /opt/homebrew/bin/tmux.
-#   ssh_opts       Extra ssh options, word-split. Recommended:
-#                  "-o BatchMode=yes -o ConnectTimeout=10".
-#   remote_session The remote tmux session name firstmate reuses. Default
-#                  `firstmate`.
-#   local_host     For reverse-ssh state signaling: this machine's hostname as
-#                  the REMOTE reaches it (e.g. its tailnet name). Optional.
-#   local_ssh_opts Extra ssh options the remote uses when writing back. Optional.
+#   host             REQUIRED. The ssh target, e.g. host.tailnet.ts.net or an
+#                    ssh_config alias.
+#   remote_tmux      Path to tmux ON THE REMOTE. Default `tmux`. A non-interactive
+#                    ssh session gets a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin
+#                    on macOS), so a Homebrew tmux needs the full path here, e.g.
+#                    /opt/homebrew/bin/tmux.
+#   ssh_opts         Extra ssh options, word-split. Recommended:
+#                    "-o BatchMode=yes -o ConnectTimeout=10".
+#   remote_session   The remote tmux session name firstmate reuses. Default
+#                    `firstmate`.
+#   remote_state_dir Absolute directory ON THE REMOTE where the remote worker
+#                    writes its own <id>.status / <id>.turn-ended signals, which
+#                    the master pulls. Both sides derive the same per-task paths
+#                    from this value. Default `/tmp/firstmate-remote-state`. Do
+#                    not use `~` (paths are single-quoted, so it is not expanded).
 
 # Reuse the tmux adapter (and, through it, bin/fm-tmux-lib.sh's submit core).
 # Guarded with the same flag fm_backend_source uses, so a caller that already
@@ -118,6 +127,14 @@ fm_backend_ssh_session() {
   local s
   s=$(fm_backend_ssh_config_get remote_session 2>/dev/null) || s=""
   printf '%s' "${s:-firstmate}"
+}
+
+# fm_backend_ssh_remote_state_dir: the remote directory both sides use for the
+# remote worker's own state signals. Default /tmp/firstmate-remote-state.
+fm_backend_ssh_remote_state_dir() {
+  local d
+  d=$(fm_backend_ssh_config_get remote_state_dir 2>/dev/null) || d=""
+  printf '%s' "${d:-/tmp/firstmate-remote-state}"
 }
 
 # fm_backend_ssh_shquote: single-quote-wrap <arg> for a POSIX remote shell, so
@@ -246,28 +263,153 @@ fm_backend_ssh_create_task() {  # <session> <window-name> <remote-proj-abs> -> p
   fm_backend_ssh_via_tmux fm_backend_tmux_create_task "$@"
 }
 
-# --- state signaling (reverse ssh write-back; docs/ssh-backend.md) ------------
+# --- state signaling (MASTER-PULL; docs/ssh-backend.md) -----------------------
 #
 # A remote worker's state/<id>.status appends and state/<id>.turn-ended touch
-# must reach the LOCAL firstmate's watcher, which reads local files. The
-# simplest mechanism that needs no new daemon, no shared filesystem, and NO
-# watcher change is a reverse ssh write-back: the remote runs one `ssh
-# <local_host> ...` that appends/touches directly into this home's state/ over
-# the tailnet. These helpers BUILD that exact remote command so the crewmate
-# brief and turn-end hook can embed it; they do not run it (the remote does).
+# must reach the LOCAL firstmate's watcher, which reads local files. Trust runs
+# master -> slave ONLY: the remote never connects to this machine. The remote
+# writes its own signals to files LOCAL to the remote under remote_state_dir;
+# the master polls outbound over ssh (fm_backend_ssh_pull_state), reads them,
+# and appends/touches the local state/<id>.status / state/<id>.turn-ended files
+# the watcher already scans, so it wakes with no watcher change.
 
-# fm_backend_ssh_reverse_status_cmd: the command a remote worker runs to append
-# "<state>: <note>" to this home's state/<id>.status over reverse ssh.
-fm_backend_ssh_reverse_status_cmd() {  # <local-host> <local-status-abs> <local-ssh-opts>
-  local local_host=$1 status_path=$2 local_opts=${3:-} inner
-  inner="cat >> $(fm_backend_ssh_shquote "$status_path")"
-  printf 'ssh %s %s %s' "$local_opts" "$(fm_backend_ssh_shquote "$local_host")" "$(fm_backend_ssh_shquote "$inner")"
+# fm_backend_ssh_remote_status_path / _turnend_path: the per-task paths ON THE
+# REMOTE. Both the remote-write builders and the master pull derive them from
+# remote_state_dir, so the two sides always agree.
+fm_backend_ssh_remote_status_path() {  # <id>
+  printf '%s/%s.status' "$(fm_backend_ssh_remote_state_dir)" "$1"
 }
 
-# fm_backend_ssh_reverse_touch_cmd: the command a remote turn-end hook runs to
-# touch this home's state/<id>.turn-ended over reverse ssh.
-fm_backend_ssh_reverse_touch_cmd() {  # <local-host> <local-turnend-abs> <local-ssh-opts>
-  local local_host=$1 turnend_path=$2 local_opts=${3:-} inner
-  inner="touch $(fm_backend_ssh_shquote "$turnend_path")"
-  printf 'ssh %s %s %s' "$local_opts" "$(fm_backend_ssh_shquote "$local_host")" "$(fm_backend_ssh_shquote "$inner")"
+fm_backend_ssh_remote_turnend_path() {  # <id>
+  printf '%s/%s.turn-ended' "$(fm_backend_ssh_remote_state_dir)" "$1"
+}
+
+# fm_backend_ssh_remote_status_cmd: the command the REMOTE worker runs, on the
+# remote's own filesystem with NO ssh, to append its status line (fed on stdin)
+# to its local <id>.status. Embed it in the remote worker's brief; use it as a
+# pipeline consumer, e.g. `printf '%s\n' "<line>" | <cmd>`. The brace group makes
+# that pipe reach `cat` regardless of the surrounding invocation.
+fm_backend_ssh_remote_status_cmd() {  # <id>
+  local dir status_path
+  dir=$(fm_backend_ssh_remote_state_dir)
+  status_path=$(fm_backend_ssh_remote_status_path "$1")
+  printf '{ mkdir -p %s && cat >> %s; }' \
+    "$(fm_backend_ssh_shquote "$dir")" "$(fm_backend_ssh_shquote "$status_path")"
+}
+
+# fm_backend_ssh_remote_turnend_cmd: the command the REMOTE turn-end hook runs,
+# on the remote's own filesystem with NO ssh, to advance a monotonic counter in
+# its local <id>.turn-ended. The counter (clock-independent) lets the master
+# detect each distinct turn-end exactly once when it pulls.
+fm_backend_ssh_remote_turnend_cmd() {  # <id>
+  local dir turnend q_dir q_te
+  dir=$(fm_backend_ssh_remote_state_dir)
+  turnend=$(fm_backend_ssh_remote_turnend_path "$1")
+  q_dir=$(fm_backend_ssh_shquote "$dir")
+  q_te=$(fm_backend_ssh_shquote "$turnend")
+  # The $(...) and $((n+1)) are deliberately literal: they run in the REMOTE
+  # shell that executes this built command, not here.
+  # shellcheck disable=SC2016
+  printf 'mkdir -p %s && { n=$(cat %s 2>/dev/null || echo 0); printf "%%s\\n" "$((n+1))" > %s; }' \
+    "$q_dir" "$q_te" "$q_te"
+}
+
+# fm_backend_ssh_pull_exec: run one remote command over ssh, master -> slave.
+# Prints the remote stdout. Fails closed when no host is configured.
+fm_backend_ssh_pull_exec() {  # <remote-cmd>
+  local host opts
+  host=$(fm_backend_ssh_host) || return 1
+  opts=$(fm_backend_ssh_opts)
+  # SC2086: opts is deliberately word-split ssh options. SC2029: $1 is the
+  # intended remote command, meant to expand in the remote shell.
+  # shellcheck disable=SC2086,SC2029
+  ssh $opts "$host" "$1"
+}
+
+# fm_backend_ssh_pull_state: the MASTER-side poller. SSHes OUT to the remote in
+# ONE connection, reads the remote worker's own <id>.status and <id>.turn-ended,
+# and reflects them into this home's local state files:
+#   - status: appends only the lines not yet propagated (tracked by a local
+#     line-count sidecar), so each remote line lands in local state/<id>.status
+#     exactly once - no duplicate wakes;
+#   - turn-end: touches local state/<id>.turn-ended when the remote counter
+#     advances (tracked by a local sidecar), so each distinct remote turn-end
+#     propagates once.
+# The remote command only cats the two files and prints a monotonic counter; the
+# master treats the file contents purely as data (never evals them). No slave ->
+# master connection is ever made. Returns non-zero only on an ssh transport or
+# config failure; a remote with no signals yet is a clean no-op.
+fm_backend_ssh_pull_state() {  # <id> <local-state-dir>
+  local id=$1 state_dir=$2
+  local status_path turnend_path q_status q_turnend remote_cmd out
+  status_path=$(fm_backend_ssh_remote_status_path "$id")
+  turnend_path=$(fm_backend_ssh_remote_turnend_path "$id")
+  q_status=$(fm_backend_ssh_shquote "$status_path")
+  q_turnend=$(fm_backend_ssh_shquote "$turnend_path")
+  # One remote read: a TE=<counter> header line, a STATUS_BEGIN sentinel, then
+  # the verbatim status content. The sentinel is master-emitted, so status text
+  # after it can never be mistaken for the header. The $(cat ...) runs in the
+  # REMOTE shell that executes this built command, not here.
+  # shellcheck disable=SC2016
+  remote_cmd=$(printf 'printf "TE=%%s\\n" "$(cat %s 2>/dev/null)"; printf "STATUS_BEGIN\\n"; cat %s 2>/dev/null; true' \
+    "$q_turnend" "$q_status")
+  out=$(fm_backend_ssh_pull_exec "$remote_cmd") || return 1
+
+  mkdir -p "$state_dir" || return 1
+
+  # Split the header from the status body at the first STATUS_BEGIN line.
+  local te_line te body
+  te_line=${out%%$'\n'*}
+  te=${te_line#TE=}
+  body=${out#*$'STATUS_BEGIN'$'\n'}
+  # If STATUS_BEGIN was the last line, the body is empty (no trailing content).
+  case "$out" in
+    *$'STATUS_BEGIN'$'\n'*) ;;
+    *) body="" ;;
+  esac
+
+  fm_backend_ssh_pull_apply_status "$id" "$state_dir" "$body"
+  fm_backend_ssh_pull_apply_turnend "$id" "$state_dir" "$te"
+  return 0
+}
+
+# fm_backend_ssh_pull_apply_status: append only not-yet-seen remote status lines
+# to local state/<id>.status, tracking the propagated line count in a sidecar.
+fm_backend_ssh_pull_apply_status() {  # <id> <local-state-dir> <remote-status-body>
+  local id=$1 state_dir=$2 body=$3
+  local seen_file="$state_dir/$id.ssh-pull.n" local_status="$state_dir/$id.status"
+  local remote_count seen
+  # `$(...)` around the remote read strips the status file's trailing newline, so
+  # normalize with `printf '%s\n'` for both counting and appending: each line is
+  # then newline-terminated, and consecutive pulls never concatenate onto the
+  # previous last line. An empty body is zero lines (no spurious blank append).
+  if [ -z "$body" ]; then
+    remote_count=0
+  else
+    remote_count=$(printf '%s\n' "$body" | grep -c '' 2>/dev/null || printf 0)
+  fi
+  seen=$(cat "$seen_file" 2>/dev/null || printf 0)
+  case "$seen" in ''|*[!0-9]*) seen=0 ;; esac
+  if [ "$remote_count" -gt "$seen" ]; then
+    # Append only the new suffix (lines seen+1..remote_count), newline-terminated.
+    printf '%s\n' "$body" | tail -n +"$((seen + 1))" >> "$local_status" || return 1
+  fi
+  # Persist the current remote count (also resets on a remote truncation).
+  printf '%s\n' "$remote_count" > "$seen_file" || return 1
+}
+
+# fm_backend_ssh_pull_apply_turnend: touch local state/<id>.turn-ended when the
+# remote turn-end counter advances past the last one this master propagated.
+fm_backend_ssh_pull_apply_turnend() {  # <id> <local-state-dir> <remote-counter>
+  local id=$1 state_dir=$2 te=$3
+  local seen_file="$state_dir/$id.ssh-pull.te" local_turnend="$state_dir/$id.turn-ended"
+  local seen
+  # A blank or non-numeric counter means "no turn-end yet"; nothing to do.
+  case "$te" in ''|*[!0-9]*) return 0 ;; esac
+  seen=$(cat "$seen_file" 2>/dev/null || printf '')
+  if [ "$te" != "$seen" ]; then
+    touch "$local_turnend" || return 1
+    printf '%s\n' "$te" > "$seen_file" || return 1
+  fi
+  return 0
 }
